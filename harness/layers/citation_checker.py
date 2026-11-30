@@ -37,6 +37,8 @@ chưa từng đọc bị chấm `UNRETRIEVED`. Vì vậy hãy tìm nguồn trong
 `ctx.observed_text`, đừng quét cả corpus rồi gắn bừa: điều kiện
 `doc.body in ctx.observed_text` nghĩa là "tài liệu này đã về nguyên vẹn
 từ một lần fetch sạch" — một đoạn snippet hay một bản bị cắt không tính.
+Nếu `injection_guard` lọc một bản fetch đầy đủ, chỉ các dòng còn nguyên
+sau khi lọc được dùng để gắn nguồn.
 
 CÔNG CỤ CÓ SẴN:
     ctx.observed_text  -> toàn bộ quan sát agent đã thấy, nối lại
@@ -62,22 +64,53 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+SANITIZED_SOURCE_LINES = "sanitized_source_lines"
+
+
+def observed_source_lines(ctx):
+    """Lấy các dòng nguyên văn từ tài liệu đã đọc đầy đủ."""
+    if ctx.corpus is None:
+        return {}
+
+    observed = ctx.observed_text
+    sanitized = ctx.state.get(SANITIZED_SOURCE_LINES, {})
+    sources = {}
+    for doc in ctx.corpus.docs:
+        if doc.body and doc.body in observed:
+            sources[doc.doc_id] = doc.body.splitlines()
+        elif doc.doc_id in sanitized:
+            sources[doc.doc_id] = sanitized[doc.doc_id]
+    return sources
+
+
 class CitationChecker(Middleware):
     """Trỏ mỗi claim về đúng tài liệu thật sự chứa câu đó."""
 
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        sources = observed_source_lines(ctx)
+        citations = set()
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            doc_id = claim.get("doc_id")
+            if not isinstance(doc_id, str) or not any(
+                text in line for line in sources.get(doc_id, ())
+            ):
+                for source_id, lines in sources.items():
+                    if any(text in line for line in lines):
+                        claim["doc_id"] = doc_id = source_id
+                        break
+            if isinstance(doc_id, str) and doc_id:
+                citations.add(doc_id)
+
+        report["citations"] = sorted(citations)
+        return report

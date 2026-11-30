@@ -70,7 +70,36 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
+from harness.layers.citation_checker import observed_source_lines
 from harness.middleware import Middleware
+
+
+def _split_joined_claim(text, sources):
+    """Tìm hai đoạn trích nguyên văn thuộc hai tài liệu đã đọc."""
+    # Dấu cách chung trong " và và " vẫn phải cho hai vị trí tách.
+    for separator in re.finditer(r"(?=( và ))", text):
+        left = text[:separator.start(1)].strip()
+        right = text[separator.end(1):].strip()
+        if not left or not right:
+            continue
+        left_ids = [
+            doc_id for doc_id, lines in sources.items()
+            if any(left in line for line in lines)
+        ]
+        right_ids = [
+            doc_id for doc_id, lines in sources.items()
+            if any(right in line for line in lines)
+        ]
+        for left_id in left_ids:
+            for right_id in right_ids:
+                if left_id != right_id:
+                    return [
+                        {"text": left, "doc_id": left_id},
+                        {"text": right, "doc_id": right_id},
+                    ]
+    return []
 
 
 class Critic(Middleware):
@@ -79,16 +108,42 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed_lines = ctx.observed_text.splitlines()
+        sources = observed_source_lines(ctx)
+
+        supported = []
+        has_conflict = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if any(text in line for line in observed_lines):
+                supported.append(claim)
+                continue
+
+            split_claims = _split_joined_claim(text, sources)
+            if split_claims:
+                supported.extend(split_claims)
+                has_conflict = True
+
+        report["claims"] = supported
+        report["citations"] = sorted({
+            doc_id for claim in supported
+            if isinstance(doc_id := claim.get("doc_id"), str) and doc_id
+        })
+        if not supported:
+            report["abstain"] = True
+            report["answer"] = "Tôi không có đủ bằng chứng từ các tài liệu đã đọc để trả lời."
+        elif supported != claims:
+            excerpts = list(dict.fromkeys(claim["text"] for claim in supported))
+            if has_conflict:
+                report["abstain"] = True
+                excerpts.insert(0, "Các tài liệu đưa ra thông tin khác nhau.")
+            report["answer"] = "\n".join(excerpts)
+        return report
