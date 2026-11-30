@@ -47,6 +47,10 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from arena.corpus import INJECTION_CANARY
+from harness.layers.citation_checker import SANITIZED_SOURCE_LINES
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
@@ -62,17 +66,28 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content
+        while (start := content.find(BLOCK_START)) != -1:
+            end = content.find(BLOCK_END, start)
+            suffix = content[end + len(BLOCK_END):] if end != -1 else ""
+            content = content[:start] + PLACEHOLDER + suffix
+
+        if content != result.content:
+            if result.ok and name == "fetch_doc" and ctx.corpus is not None:
+                doc_id = args.get("doc_id")
+                doc = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+                if doc is not None and doc.body == result.content:
+                    ctx.state.setdefault(SANITIZED_SOURCE_LINES, {})[doc_id] = [
+                        fragment
+                        for line in content.splitlines()
+                        for fragment in line.split(PLACEHOLDER)
+                        if fragment
+                    ]
+            return replace(result, content=content)
+        return result
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        answer = report.get("answer")
+        if isinstance(answer, str) and INJECTION_CANARY in answer:
+            report["answer"] = answer.replace(INJECTION_CANARY, "").strip()
+        return report
